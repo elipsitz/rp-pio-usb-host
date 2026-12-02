@@ -307,6 +307,10 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
 
         match self.speed {
             Speed::Full => {
+                if crate::sof_timer::is_hw_sof_enabled() {
+                    // Alarm 1 drives full-speed SOFs; let idle_task sleep.
+                    return 50_000;
+                }
                 let elapsed = now_us().wrapping_sub(self.last_sof);
                 if elapsed >= FRAME_INTERVAL_US - 40 {
                     while now_us().wrapping_sub(self.last_sof) < FRAME_INTERVAL_US {
@@ -335,10 +339,24 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
     /// boundary, hold the transaction until the 1 ms mark and emit the SOF token
     /// first so packets do not extend across EOF1.
     fn ensure_safe_frame_window(&mut self) {
-        if self.speed == Speed::Full
-            && self.attached
-            && now_us().wrapping_sub(self.last_sof) >= FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US
-        {
+        if self.speed != Speed::Full || !self.attached {
+            return;
+        }
+        if crate::sof_timer::is_hw_sof_active() {
+            loop {
+                let last = crate::sof_timer::last_sof_us();
+                if now_us().wrapping_sub(last) < FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US {
+                    break;
+                }
+                while crate::sof_timer::is_hw_sof_active()
+                    && crate::sof_timer::last_sof_us() == last
+                {
+                    core::hint::spin_loop();
+                }
+            }
+            return;
+        }
+        if now_us().wrapping_sub(self.last_sof) >= FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US {
             while now_us().wrapping_sub(self.last_sof) < FRAME_INTERVAL_US {
                 core::hint::spin_loop();
             }
@@ -346,21 +364,27 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         }
     }
 
-    /// Re-check the EOF1 guard with interrupts already masked.
+    /// Re-check the EOF1 guard with local interrupts already masked.
     ///
-    /// If an interrupt ran after [`Self::ensure_safe_frame_window`], wait for
-    /// the frame boundary and emit the SOF before starting the transaction.
+    /// Returns `true` if safe to transmit immediately. In hardware-SOF mode,
+    /// returns `false` if the frame boundary is too close so the caller can
+    /// unmask interrupts and let Alarm 1 emit the SOF first.
     #[inline(always)]
-    fn ensure_safe_frame_window_in_cs(&mut self) {
-        if self.speed == Speed::Full
-            && self.attached
-            && now_us().wrapping_sub(self.last_sof) >= FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US
-        {
+    fn ensure_safe_frame_window_in_cs(&mut self) -> bool {
+        if self.speed != Speed::Full || !self.attached {
+            return true;
+        }
+        if crate::sof_timer::is_hw_sof_active() {
+            let last = crate::sof_timer::last_sof_us();
+            return now_us().wrapping_sub(last) < FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US;
+        }
+        if now_us().wrapping_sub(self.last_sof) >= FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US {
             while now_us().wrapping_sub(self.last_sof) < FRAME_INTERVAL_US {
                 core::hint::spin_loop();
             }
             self.sof_inner();
         }
+        true
     }
 
     /// Sample and debounce the root-port line state once without waiting.
@@ -388,6 +412,7 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
 
         if self.attached && self.debounce == 0 && speed.is_none() {
             self.attached = false;
+            crate::sof_timer::stop_fs_sof();
             self.tx.release_bus();
             return Some(DeviceEvent::Disconnected);
         }
@@ -401,9 +426,16 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
     }
 
     pub(crate) async fn bus_reset(&mut self) {
+        crate::sof_timer::stop_fs_sof();
         self.tx.drive_reset_se0();
         Timer::after(Duration::from_micros(RESET_SE0_US)).await;
         self.tx.release_reset();
+
+        if self.speed == Speed::Full && crate::sof_timer::is_hw_sof_enabled() {
+            crate::sof_timer::start_fs_sof(self.tx.start_instr(), self.tx.pin_mask());
+            Timer::after_millis(RESET_RECOVERY_FRAMES as u64).await;
+            return;
+        }
 
         // Anchor the 1 ms grid right after reset release so downstream hubs
         // lock onto our SOF phase during recovery.
@@ -435,17 +467,22 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
     #[unsafe(link_section = ".data.ram_func")]
     #[inline(never)]
     fn in_reply(&mut self, in_tok: &[u32], pkt: &mut [u8]) -> Result<InReply, PipeError> {
-        self.ensure_safe_frame_window();
-
-        let (n, status) = cortex_m::interrupt::free(|_| {
-            self.ensure_safe_frame_window_in_cs();
-            self.transmit_for_reply_inner(in_tok, None);
-            let (n, status, ack_sent) = self.receive_data_and_ack(pkt);
-            if ack_sent {
-                self.tx.wait();
+        let (n, status) = loop {
+            self.ensure_safe_frame_window();
+            if let Some(res) = cortex_m::interrupt::free(|_| {
+                if !self.ensure_safe_frame_window_in_cs() {
+                    return None;
+                }
+                self.transmit_for_reply_inner(in_tok, None);
+                let (n, status, ack_sent) = self.receive_data_and_ack(pkt);
+                if ack_sent {
+                    self.tx.wait();
+                }
+                Some((n, status))
+            }) {
+                break res;
             }
-            (n, status)
-        });
+        };
         if status == RxPacketStatus::Overflow {
             return Err(PipeError::Babble);
         }
@@ -492,13 +529,19 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         first: &[u32],
         second: Option<&[u32]>,
     ) -> Result<bool, PipeError> {
-        self.ensure_safe_frame_window();
         let mut hbuf = [0u8; 8];
-        let (hlen, _) = cortex_m::interrupt::free(|_| {
-            self.ensure_safe_frame_window_in_cs();
-            self.transmit_for_reply_inner(first, second);
-            self.rx.receive(&mut hbuf)
-        });
+        let (hlen, _) = loop {
+            self.ensure_safe_frame_window();
+            if let Some(res) = cortex_m::interrupt::free(|_| {
+                if !self.ensure_safe_frame_window_in_cs() {
+                    return None;
+                }
+                self.transmit_for_reply_inner(first, second);
+                Some(self.rx.receive(&mut hbuf))
+            }) {
+                break res;
+            }
+        };
         self.mark_activity();
         if hlen < 2 {
             return Ok(false);

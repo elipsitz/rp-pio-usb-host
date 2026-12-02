@@ -197,6 +197,16 @@ impl<'a, PIO: UsbPioInstance> TxDriver<'a, PIO> {
         ram::pio_sm_enable::<PIO, 0>();
     }
 
+    /// Return the speed-specific PIO instruction that starts TX playback.
+    pub(crate) fn start_instr(&self) -> u16 {
+        self.tx_start_instr
+    }
+
+    /// Return the PIO-local pin mask used to wait for bus release after EOP.
+    pub(crate) fn pin_mask(&self) -> u32 {
+        self.tx_pin_mask
+    }
+
     /// Wait until the PIO player has emitted EOP and reached its released-bus slot.
     #[inline(always)]
     pub fn wait(&mut self) {
