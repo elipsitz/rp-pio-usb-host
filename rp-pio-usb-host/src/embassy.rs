@@ -97,6 +97,24 @@ fn needs_terminating_zlp(len: usize, mps: usize, ensure_transaction_end: bool) -
     ensure_transaction_end && len != 0 && len.is_multiple_of(mps)
 }
 
+/// Yield once to the executor.
+///
+/// Back-to-back PIO transfers complete synchronously when the bus mutex is
+/// free. Yielding lets sibling USB pipes, `idle_task`, and other tasks run.
+async fn yield_now() {
+    let mut yielded = false;
+    core::future::poll_fn(|cx| {
+        if yielded {
+            core::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 impl<'a, 'd: 'a, T: pipe::Type, D: pipe::Direction, PIO: UsbPioInstance>
     PioPipe<'a, 'd, T, D, PIO>
 {
@@ -112,7 +130,10 @@ impl<'a, 'd: 'a, T: pipe::Type, D: pipe::Direction, PIO: UsbPioInstance>
                 Err(PipeError::Timeout) => {
                     Timer::after(Duration::from_micros(self.interval_us as u64)).await;
                 }
-                _ => return res,
+                _ => {
+                    yield_now().await;
+                    return res;
+                }
             }
         }
     }
@@ -191,7 +212,10 @@ impl<'a, 'd: 'a, T: pipe::Type, D: pipe::Direction, PIO: UsbPioInstance> UsbPipe
                 Err(PipeError::Timeout) => {
                     Timer::after(Duration::from_micros(self.interval_us as u64)).await;
                 }
-                _ => return res,
+                _ => {
+                    yield_now().await;
+                    return res;
+                }
             }
         }
     }
