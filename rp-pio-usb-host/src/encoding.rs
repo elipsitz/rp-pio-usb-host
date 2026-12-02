@@ -7,13 +7,11 @@ use crate::crc::{calc_crc5, calc_crc16};
 pub(crate) const MAX_DATA_PAYLOAD_BYTES: usize = 64;
 /// Maximum raw packet buffer: SYNC, PID, DATA payload, and CRC16.
 pub(crate) const MAX_DATA_PACKET_BYTES: usize = MAX_DATA_PAYLOAD_BYTES + 4;
-/// Worst-case encoded symbol bytes for a 64-byte DATA packet.
+/// Worst-case FIFO words for a 64-byte DATA packet.
 ///
-/// Bit stuffing inserts at most one bit after every six consecutive one bits
-/// (USB 2.0 §7.1.9). This bound covers SYNC/PID/payload/CRC16 plus EOP and idle
-/// padding.
-pub(crate) const MAX_ENCODED_PACKET_BYTES: usize = 160;
-/// FIFO words required by [`MAX_ENCODED_PACKET_BYTES`].
+/// Bit stuffing inserts at most one bit after six consecutive one bits
+/// (USB 2.0 §7.1.9). A 68-byte packet produces at most 636 symbols including
+/// EOP, which fits in 40 32-bit words (16 symbols per word).
 pub(crate) const MAX_DATA_PACKET_WORDS: usize = 40;
 
 /// 2-bit TX symbols = `out pc` jump targets into the `usb_tx` player
@@ -27,108 +25,81 @@ const SYM_COMP: u8 = 2;
 /// Logical K symbol for the currently selected TX PIO program.
 const SYM_K: u8 = 3;
 
-/// Encode a raw USB packet into the 2-bit symbols consumed by the TX PIO player.
+/// Encode a raw USB packet directly into big-endian TX FIFO words.
 ///
-/// USB transmits each byte LSB-first, uses NRZI where zero bits cause a
-/// transition (USB 2.0 §7.1.8), and inserts a stuff bit after six consecutive
-/// one bits (§7.1.9). The resulting line symbols are packed four per byte,
-/// most-significant symbol first, because the PIO player consumes bits from the
-/// MSB end of each FIFO word.
+/// USB sends each byte LSB-first with NRZI coding (USB 2.0 §7.1.8) and inserts
+/// a stuff bit after six consecutive one bits (§7.1.9). Each 32-bit word holds
+/// 16 two-bit symbols, MSB-first, matching the TX PIO shift direction.
 ///
-/// Appends the low-/full-speed EOP sequence (§7.1.7.2) as `SE0` then `COMP`
-/// and pads with idle-J symbols to a byte boundary. Returns the number of
-/// encoded bytes written to `out`.
-///
-/// `out` must have room for two encoded bits per input bit, worst-case stuffing,
-/// EOP, and up to three alignment symbols. Its initial contents are irrelevant.
-fn encode_tx_data(buffer: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut bit_idx: usize = 0;
-    let mut state_j = true; // current NRZI line state
-    let mut stuffing: i32 = 6;
-
-    // Append a 2-bit symbol at the current bit position.
-    #[inline(always)]
-    fn put(out: &mut [u8], bit_idx: &mut usize, sym: u8) -> Option<()> {
-        let byte_idx = *bit_idx >> 2;
-        if byte_idx >= out.len() {
-            return None;
-        }
-        out[byte_idx] = (out[byte_idx] << 2) | sym;
-        *bit_idx += 1;
-        Some(())
-    }
-
-    for &data_byte in buffer {
-        for b in 0..8 {
-            if data_byte & (1 << b) != 0 {
-                // '1' → no transition; emit the symbol for the current state.
-                put(out, &mut bit_idx, if state_j { SYM_J } else { SYM_K })?;
-                stuffing -= 1;
-            } else {
-                // '0' → transition.
-                if state_j {
-                    put(out, &mut bit_idx, SYM_K)?;
-                    state_j = false;
-                } else {
-                    put(out, &mut bit_idx, SYM_J)?;
-                    state_j = true;
-                }
-                stuffing = 6;
-            }
-
-            if stuffing == 0 {
-                // Insert a stuff bit (forced transition).
-                if state_j {
-                    put(out, &mut bit_idx, SYM_K)?;
-                    state_j = false;
-                } else {
-                    put(out, &mut bit_idx, SYM_J)?;
-                    state_j = true;
-                }
-                stuffing = 6;
-            }
-        }
-    }
-
-    // EOP marker: SE0 then COMP (the player turns COMP into the real EOP).
-    put(out, &mut bit_idx, SYM_SE0)?;
-    put(out, &mut bit_idx, SYM_COMP)?;
-    // Terminate the buffer with idle-J until byte-aligned.
-    loop {
-        put(out, &mut bit_idx, SYM_J)?;
-        if bit_idx & 0x03 == 0 {
-            break;
-        }
-    }
-
-    Some(bit_idx >> 2)
-}
-
-/// Repack the encoder's MSB-first symbol **bytes** into big-endian u32 **words**
-/// for the TX FIFO. With `shift_out` = Left + `auto_fill` threshold 32, `out pc,
-/// 2` consumes bits \[31:30\] first, so byte 0 (which holds the first 4 symbols in
-/// its top bits) must sit in bits \[31:24\]: `word = b0<<24 | b1<<16 | b2<<8 | b3`.
-/// The tail is padded with `0x55` (four idle-J symbols) — harmless trailing Js
-/// after EOP, since COMP has already released the bus. Returns the word count.
-fn repack_for_fifo(encoded: &[u8], words: &mut [u32]) -> Option<usize> {
-    let n_words = encoded.len().div_ceil(4);
-    if n_words > words.len() {
+/// This function appends `SE0` and `COMP` for EOP (§7.1.7.2), pads the final
+/// word with idle-J symbols, and returns the word count. It runs from RAM to
+/// avoid flash cache latency during packet preparation.
+#[unsafe(link_section = ".data.ram_func")]
+#[inline(never)]
+fn encode_direct(pkt: &[u8], words: &mut [u32]) -> Option<usize> {
+    // Check worst-case output size once: 8 bits per byte, up to 1 stuff bit
+    // per 6 ones, and 2 EOP symbols.
+    let raw_bits = pkt.len() * 8;
+    let max_symbols = raw_bits + raw_bits / 6 + 2;
+    if max_symbols.div_ceil(16) > words.len() {
         return None;
     }
-    for (w, slot) in words.iter_mut().enumerate().take(n_words) {
-        let mut group = [0x55u8; 4]; // idle-J symbol padding (0b01 ×4) for the partial tail
-        let start = w * 4;
-        let avail = (encoded.len() - start).min(4);
-        group[..avail].copy_from_slice(&encoded[start..start + avail]);
-        *slot = u32::from_be_bytes(group);
-    }
-    Some(n_words)
-}
 
-/// Encode one USB packet into FIFO `words`, returning the word count.
-fn encode<const N: usize>(pkt: &[u8], scratch: &mut [u8; N], words: &mut [u32]) -> Option<usize> {
-    let n = encode_tx_data(pkt, scratch)?;
-    repack_for_fifo(&scratch[..n], words)
+    let mut state_j = true;
+    let mut stuffing: u32 = 6;
+    let mut cur_word: u32 = 0;
+    let mut syms_in_word: u32 = 0;
+    let mut word_idx: usize = 0;
+
+    macro_rules! emit {
+        ($sym:expr) => {{
+            cur_word = (cur_word << 2) | ($sym as u32);
+            syms_in_word += 1;
+            if syms_in_word == 16 {
+                words[word_idx] = cur_word;
+                word_idx += 1;
+                cur_word = 0;
+                syms_in_word = 0;
+            }
+        }};
+    }
+
+    for &byte in pkt {
+        let mut b = byte;
+        for _ in 0..8 {
+            if (b & 1) != 0 {
+                // '1' keeps the current line state.
+                emit!(if state_j { SYM_J } else { SYM_K });
+                stuffing -= 1;
+            } else {
+                // '0' toggles the line state.
+                state_j = !state_j;
+                emit!(if state_j { SYM_J } else { SYM_K });
+                stuffing = 6;
+            }
+            if stuffing == 0 {
+                // Insert a forced transition after six consecutive ones.
+                state_j = !state_j;
+                emit!(if state_j { SYM_J } else { SYM_K });
+                stuffing = 6;
+            }
+            b >>= 1;
+        }
+    }
+
+    // Append EOP (SE0 then COMP) and pad the tail word with idle-J symbols.
+    emit!(SYM_SE0);
+    emit!(SYM_COMP);
+    if syms_in_word != 0 {
+        while syms_in_word < 16 {
+            cur_word = (cur_word << 2) | (SYM_J as u32);
+            syms_in_word += 1;
+        }
+        words[word_idx] = cur_word;
+        word_idx += 1;
+    }
+
+    Some(word_idx)
 }
 
 /// FIFO-ready encoding of `[SYNC, ACK]`.
@@ -155,9 +126,8 @@ pub(crate) fn build_sof(frame: u16) -> [u32; 3] {
         (f & 0xff) as u8,
         (((f >> 8) & 0x07) as u8) | (crc5 << 3),
     ];
-    let mut scratch = [0u8; 12];
     let mut words = [0x55555555u32; 3];
-    let n = match encode(&pkt, &mut scratch, &mut words) {
+    let n = match encode_direct(&pkt, &mut words) {
         Some(n) => n,
         None => unreachable!("SOF packet fits fixed TX buffers"),
     };
@@ -181,9 +151,8 @@ pub(crate) fn build_token(pid: u8, addr: u8, ep: u8) -> [u32; 3] {
         (dat & 0xff) as u8,
         (crc5 << 3) | (((dat >> 8) & 0x1f) as u8),
     ];
-    let mut scratch = [0u8; 12];
     let mut words = [0x55555555u32; 3];
-    let n = match encode(&pkt, &mut scratch, &mut words) {
+    let n = match encode_direct(&pkt, &mut words) {
         Some(n) => n,
         None => unreachable!("token packet fits fixed TX buffers"),
     };
@@ -214,17 +183,15 @@ fn build_data_packet(pid: u8, payload: &[u8], out: &mut [u8]) -> Option<usize> {
 /// DATA packet format and CRC16 placement are defined in USB 2.0 §8.4.4 and
 /// §8.3.5. `pid` must be `USB_PID_DATA0` or `USB_PID_DATA1`.
 ///
-/// `packet` must be at least `payload.len() + 4` bytes. `scratch` must be large
-/// enough for the encoded symbol bytes, and `words` must be large enough for the
-/// FIFO words. Returns the initialized part of `words`.
-pub(crate) fn build_data<'w, const N: usize>(
+/// `packet` must hold at least `payload.len() + 4` bytes, and `words` must hold
+/// the encoded FIFO words. Returns the initialized prefix of `words`.
+pub(crate) fn build_data<'w>(
     pid: u8,
     payload: &[u8],
     packet: &mut [u8],
-    scratch: &mut [u8; N],
     words: &'w mut [u32],
 ) -> Option<&'w [u32]> {
     let n = build_data_packet(pid, payload, packet)?;
-    let n = encode(&packet[..n], scratch, words)?;
+    let n = encode_direct(&packet[..n], words)?;
     Some(&words[..n])
 }

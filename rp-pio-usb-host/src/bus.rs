@@ -147,9 +147,6 @@ pub struct Bus<'a, PIO: UsbPioInstance> {
     /// Current 11-bit SOF frame counter.
     frame: u16,
 
-    /// Scratch buffer for the NRZI/bit-stuff encoder.
-    enc: [u8; crate::encoding::MAX_ENCODED_PACKET_BYTES],
-
     /// Transmit driver for sending packets on the bus.
     tx: TxDriver<'a, PIO>,
 
@@ -232,7 +229,6 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
             last_activity: now,
             last_sof: now,
             frame: 0,
-            enc: [0u8; crate::encoding::MAX_ENCODED_PACKET_BYTES],
             tx,
             rx,
         }
@@ -555,7 +551,7 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         let mut dbuf = [0u8; crate::encoding::MAX_DATA_PACKET_BYTES];
 
         let mut data_w = [0u32; crate::encoding::MAX_DATA_PACKET_WORDS];
-        let data_w = crate::encoding::build_data(pid, data, &mut dbuf, &mut self.enc, &mut data_w)
+        let data_w = crate::encoding::build_data(pid, data, &mut dbuf, &mut data_w)
             .ok_or(PipeError::BufferOverflow)?;
 
         self.transmit_and_check_ack(&out_tok, Some(data_w))
@@ -566,14 +562,9 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         let setup_tok = crate::encoding::build_token(crate::pid::USB_PID_SETUP, addr, ep);
         let mut data0 = [0u8; crate::encoding::MAX_DATA_PACKET_BYTES];
         let mut data_w = [0u32; crate::encoding::MAX_DATA_PACKET_WORDS];
-        let data_w = crate::encoding::build_data(
-            crate::pid::USB_PID_DATA0,
-            setup,
-            &mut data0,
-            &mut self.enc,
-            &mut data_w,
-        )
-        .ok_or(PipeError::BufferOverflow)?;
+        let data_w =
+            crate::encoding::build_data(crate::pid::USB_PID_DATA0, setup, &mut data0, &mut data_w)
+                .ok_or(PipeError::BufferOverflow)?;
 
         if self.transmit_and_check_ack(&setup_tok, Some(data_w))? {
             Ok(())
@@ -785,15 +776,14 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         }
     }
 
-    /// Single nonblocking step of a bulk/interrupt OUT transfer.
-    pub(crate) fn request_out(
+    /// Send one pre-encoded bulk or interrupt OUT packet.
+    pub(crate) fn request_out_encoded(
         &mut self,
-        addr: u8,
-        ep: u8,
-        data: &[u8],
+        out_tok: &[u32; 3],
+        data_w: &[u32],
         toggle_data1: &mut bool,
     ) -> Result<(), PipeError> {
-        match self.out_once(addr, ep, *toggle_data1, data) {
+        match self.transmit_and_check_ack(out_tok, Some(data_w)) {
             Ok(true) => {
                 *toggle_data1 = !*toggle_data1;
                 Ok(())

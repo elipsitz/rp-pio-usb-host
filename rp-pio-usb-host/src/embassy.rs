@@ -119,11 +119,25 @@ impl<'a, 'd: 'a, T: pipe::Type, D: pipe::Direction, PIO: UsbPioInstance>
     PioPipe<'a, 'd, T, D, PIO>
 {
     /// Send one OUT packet, retrying NAK/no-response until cancellation.
+    ///
+    /// Encode the token and DATA words before locking the bus mutex. This keeps
+    /// software encoding off the SOF path and reuses the words across retries.
     async fn request_out_packet(&mut self, data: &[u8]) -> Result<(), PipeError> {
+        let out_tok = crate::encoding::build_token(crate::pid::USB_PID_OUT, self.addr, self.ep);
+        let pid = if self.toggle_data1 {
+            crate::pid::USB_PID_DATA1
+        } else {
+            crate::pid::USB_PID_DATA0
+        };
+        let mut dbuf = [0u8; crate::encoding::MAX_DATA_PACKET_BYTES];
+        let mut data_w = [0u32; crate::encoding::MAX_DATA_PACKET_WORDS];
+        let encoded = crate::encoding::build_data(pid, data, &mut dbuf, &mut data_w)
+            .ok_or(PipeError::BufferOverflow)?;
+
         loop {
             let res = {
                 let mut bus = self.shared.bus.lock().await;
-                bus.request_out(self.addr, self.ep, data, &mut self.toggle_data1)
+                bus.request_out_encoded(&out_tok, encoded, &mut self.toggle_data1)
             };
 
             match res {
