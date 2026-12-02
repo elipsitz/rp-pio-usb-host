@@ -69,13 +69,12 @@ const DATA_TOTAL_CAP: u32 = 400;
 /// helper because it runs in the synchronous transaction path.
 const FRAME_INTERVAL_US: u32 = 1000;
 
-/// Worst-case duration of a Full-Speed transaction plus EOF1 width, in microseconds.
+/// Guard margin before a full-speed 1 ms frame boundary, in microseconds.
 ///
-/// Transactions must complete before the EOF1 delimiter. The worst-case full-speed
-/// transaction timing, including token TX, up to an 8 microsecond SOP wait,
-/// a maximally bit-stuffed 64-byte DATA packet, and ACK TX is about 70 microseconds.
-/// 75 microseconds covers both the transaction and the EOF1 window itself.
-const FS_EOF_GUARD_MARGIN_US: u32 = 75;
+/// Full-speed transactions must finish before a hub's EOF1 delimiter (~997 us).
+/// A worst-case 64-byte DATA packet plus token TX, hub delay, SOP wait, and ACK
+/// takes about 70-75 us. 120 us leaves margin for clock and interrupt jitter.
+const FS_EOF_GUARD_MARGIN_US: u32 = 120;
 
 /// Pull-down configuration for the USB bus.
 ///
@@ -257,13 +256,28 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         self.rx.set_speed(speed);
     }
 
-    /// Drive a single SOF frame (keep-alive). Advances the internal frame counter.
-    fn sof(&mut self) {
-        self.last_sof = now_us();
+    /// Emit one full-speed SOF packet and advance the frame counter.
+    ///
+    /// Small wakeup jitter stays locked to the 1.000 ms grid so phase drift
+    /// does not build up against a downstream hub's frame timer (USB 2.0
+    /// §11.8.1). Larger delays re-anchor to the actual wire timestamp.
+    fn sof_inner(&mut self) {
+        let now = now_us();
+        let dt = now.wrapping_sub(self.last_sof);
+        if (FRAME_INTERVAL_US..FRAME_INTERVAL_US + 15).contains(&dt) {
+            self.last_sof = self.last_sof.wrapping_add(FRAME_INTERVAL_US);
+        } else {
+            self.last_sof = now;
+        }
         self.mark_activity();
         let sof = crate::encoding::build_sof(self.frame);
         self.tx.transmit(&sof);
         self.frame = self.frame.wrapping_add(1) & 0x7ff;
+    }
+
+    /// Emit one full-speed SOF packet with interrupts masked.
+    fn sof(&mut self) {
+        critical_section::with(|_| self.sof_inner());
     }
 
     /// Low-speed keep-alive: send a single low-speed **EOP** via the TX player. Encoding
@@ -281,8 +295,11 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         self.tx.transmit(&crate::encoding::LS_KEEPALIVE_PACKET);
     }
 
-    /// Emit a frame keep-alive if due, and return the microseconds remaining until
-    /// the next keep-alive deadline.
+    /// Emit a keep-alive if due, and return microseconds to wait before the
+    /// next check.
+    ///
+    /// For full-speed buses, wake 30 us early and spin to the exact 1.000 ms
+    /// mark so timer wakeup jitter does not delay the SOF.
     pub(crate) fn keepalive(&mut self) -> u32 {
         if !self.attached {
             return FRAME_INTERVAL_US;
@@ -290,10 +307,15 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
 
         match self.speed {
             Speed::Full => {
-                if now_us().wrapping_sub(self.last_sof) >= FRAME_INTERVAL_US {
+                let elapsed = now_us().wrapping_sub(self.last_sof);
+                if elapsed >= FRAME_INTERVAL_US - 40 {
+                    while now_us().wrapping_sub(self.last_sof) < FRAME_INTERVAL_US {
+                        core::hint::spin_loop();
+                    }
                     self.sof();
                 }
-                FRAME_INTERVAL_US.saturating_sub(now_us().wrapping_sub(self.last_sof))
+                let rem = FRAME_INTERVAL_US.saturating_sub(now_us().wrapping_sub(self.last_sof));
+                rem.saturating_sub(30).max(1)
             }
             Speed::Low => {
                 if now_us().wrapping_sub(self.last_activity) >= FRAME_INTERVAL_US {
@@ -321,6 +343,23 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
                 core::hint::spin_loop();
             }
             self.sof();
+        }
+    }
+
+    /// Re-check the EOF1 guard with interrupts already masked.
+    ///
+    /// If an interrupt ran after [`Self::ensure_safe_frame_window`], wait for
+    /// the frame boundary and emit the SOF before starting the transaction.
+    #[inline(always)]
+    fn ensure_safe_frame_window_in_cs(&mut self) {
+        if self.speed == Speed::Full
+            && self.attached
+            && now_us().wrapping_sub(self.last_sof) >= FRAME_INTERVAL_US - FS_EOF_GUARD_MARGIN_US
+        {
+            while now_us().wrapping_sub(self.last_sof) < FRAME_INTERVAL_US {
+                core::hint::spin_loop();
+            }
+            self.sof_inner();
         }
     }
 
@@ -366,10 +405,15 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         Timer::after(Duration::from_micros(RESET_SE0_US)).await;
         self.tx.release_reset();
 
+        // Anchor the 1 ms grid right after reset release so downstream hubs
+        // lock onto our SOF phase during recovery.
+        self.last_sof = now_us().wrapping_sub(FRAME_INTERVAL_US);
         for _ in 0..RESET_RECOVERY_FRAMES {
-            self.keepalive();
-            Self::wait_for_next_frame().await;
+            let delay_us = self.keepalive();
+            Timer::after_micros(delay_us as u64).await;
         }
+        // Emit one final SOF so the caller starts with a full 1 ms window.
+        let _ = self.keepalive();
     }
 
     /// Record that a packet was just transmitted.
@@ -393,13 +437,15 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
     fn in_reply(&mut self, in_tok: &[u32], pkt: &mut [u8]) -> Result<InReply, PipeError> {
         self.ensure_safe_frame_window();
 
-        let (n, status, ack_sent) = critical_section::with(|_| {
+        let (n, status) = critical_section::with(|_| {
+            self.ensure_safe_frame_window_in_cs();
             self.transmit_for_reply_inner(in_tok, None);
-            self.receive_data_and_ack(pkt)
+            let (n, status, ack_sent) = self.receive_data_and_ack(pkt);
+            if ack_sent {
+                self.tx.wait();
+            }
+            (n, status)
         });
-        if ack_sent {
-            self.tx.wait();
-        }
         if status == RxPacketStatus::Overflow {
             return Err(PipeError::Babble);
         }
@@ -449,6 +495,7 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         self.ensure_safe_frame_window();
         let mut hbuf = [0u8; 8];
         let (hlen, _) = critical_section::with(|_| {
+            self.ensure_safe_frame_window_in_cs();
             self.transmit_for_reply_inner(first, second);
             self.rx.receive(&mut hbuf)
         });
