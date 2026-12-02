@@ -223,9 +223,9 @@ impl<'a, PIO: UsbPioInstance> TxDriver<'a, PIO> {
         if remaining.is_empty() {
             self.start_tx();
         } else {
-            // Once SM0 starts, prevent a long interrupt from draining the FIFO
-            // before software has queued the rest of the packet.
-            critical_section::with(|_| {
+            // Mask local interrupts after SM0 starts so software refills the
+            // FIFO before it drains. Avoids a cross-core spinlock.
+            cortex_m::interrupt::free(|_| {
                 self.start_tx();
                 for word in remaining {
                     while ram::pio_sm_tx_full::<PIO, 0>() {}

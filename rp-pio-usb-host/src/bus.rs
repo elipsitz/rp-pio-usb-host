@@ -275,9 +275,9 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
         self.frame = self.frame.wrapping_add(1) & 0x7ff;
     }
 
-    /// Emit one full-speed SOF packet with interrupts masked.
+    /// Emit one full-speed SOF packet with local interrupts masked.
     fn sof(&mut self) {
-        critical_section::with(|_| self.sof_inner());
+        cortex_m::interrupt::free(|_| self.sof_inner());
     }
 
     /// Low-speed keep-alive: send a single low-speed **EOP** via the TX player. Encoding
@@ -437,7 +437,7 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
     fn in_reply(&mut self, in_tok: &[u32], pkt: &mut [u8]) -> Result<InReply, PipeError> {
         self.ensure_safe_frame_window();
 
-        let (n, status) = critical_section::with(|_| {
+        let (n, status) = cortex_m::interrupt::free(|_| {
             self.ensure_safe_frame_window_in_cs();
             self.transmit_for_reply_inner(in_tok, None);
             let (n, status, ack_sent) = self.receive_data_and_ack(pkt);
@@ -494,7 +494,7 @@ impl<'a, PIO: UsbPioInstance> Bus<'a, PIO> {
     ) -> Result<bool, PipeError> {
         self.ensure_safe_frame_window();
         let mut hbuf = [0u8; 8];
-        let (hlen, _) = critical_section::with(|_| {
+        let (hlen, _) = cortex_m::interrupt::free(|_| {
             self.ensure_safe_frame_window_in_cs();
             self.transmit_for_reply_inner(first, second);
             self.rx.receive(&mut hbuf)

@@ -24,6 +24,7 @@ features = ["rp2040"]
 default-target = "thumbv6m-none-eabi"
 
 [dependencies]
+cortex-m = "0.7"
 critical-section = "1.2.0"
 embassy-rp = "0.10.0"
 embassy-sync = "0.8.0"
